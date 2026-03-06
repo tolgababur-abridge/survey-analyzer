@@ -1,0 +1,940 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Survey Analyzer</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            brand: { 50:'#eef2ff', 100:'#e0e7ff', 500:'#6366f1', 600:'#4f46e5', 700:'#4338ca' }
+          }
+        }
+      }
+    };
+  </script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    .drop-zone { transition: all 0.15s ease; }
+    .drop-zone.active { border-color: #4f46e5; background: #eef2ff; transform: scale(1.01); }
+    .metric-card { transition: box-shadow 0.2s; }
+    .metric-card:hover { box-shadow: 0 8px 30px rgba(0,0,0,0.08); }
+    .fade-in { animation: fadeIn 0.25s ease; }
+    @keyframes fadeIn { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+    .step-line { flex: 1; height: 2px; }
+    /* Scrollable question table */
+    .q-table-wrap { max-height: 420px; overflow-y: auto; }
+    /* Thin scrollbar */
+    .q-table-wrap::-webkit-scrollbar { width: 4px; }
+    .q-table-wrap::-webkit-scrollbar-thumb { background: #d1d5db; border-radius: 4px; }
+  </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+  <div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useMemo } = React;
+
+/* ══════════════════════════════════════════════════════════
+   UTILITIES
+══════════════════════════════════════════════════════════ */
+
+const parseFile = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array', cellDates: true });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      const headers = rows.length ? Object.keys(rows[0]) : [];
+      resolve({ headers, rows, fileName: file.name, rowCount: rows.length });
+    } catch (err) { reject(err); }
+  };
+  reader.onerror = () => reject(new Error('File read failed'));
+  reader.readAsArrayBuffer(file);
+});
+
+const detectIdColumn = (headers, rows) => {
+  const emailHdr = headers.find(h => /email/i.test(h));
+  if (emailHdr) return emailHdr;
+  const idHdr = headers.find(h => /^(id|user_?id|respondent|participant|contact)$/i.test(h));
+  if (idHdr) return idHdr;
+  for (const h of headers) {
+    const sample = rows.slice(0, 20).map(r => String(r[h] ?? ''));
+    const hits = sample.filter(v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)).length;
+    if (hits >= Math.min(3, sample.filter(Boolean).length * 0.4)) return h;
+  }
+  return headers[0] || '';
+};
+
+const jaccard = (a, b) => {
+  const norm = s => s.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+  const sa = new Set(norm(a)), sb = new Set(norm(b));
+  const inter = [...sa].filter(w => sb.has(w)).length;
+  const union = new Set([...sa, ...sb]).size;
+  return union === 0 ? 0 : inter / union;
+};
+
+const autoMatchColumns = (preH, postH, threshold = 0.25) => {
+  const used = new Set();
+  const pairs = [];
+  for (const pre of preH) {
+    let best = null, bestScore = threshold - 0.001;
+    for (const post of postH) {
+      if (used.has(post)) continue;
+      const s = jaccard(pre, post);
+      if (s > bestScore) { bestScore = s; best = post; }
+    }
+    if (best) { used.add(best); pairs.push({ pre, post: best }); }
+    else pairs.push({ pre, post: null });
+  }
+  for (const post of postH) {
+    if (!used.has(post)) pairs.push({ pre: null, post });
+  }
+  return pairs;
+};
+
+const detectType = (header, values) => {
+  if (/timestamp|submit.?date|start.?date|complete|recorded/i.test(header)) return 'open_ended';
+  const nonEmpty = values.filter(v => v !== '' && v != null);
+  if (!nonEmpty.length) return 'open_ended';
+  const nums = nonEmpty.map(v => parseFloat(String(v))).filter(v => !isNaN(v));
+  const numRatio = nums.length / nonEmpty.length;
+  if (numRatio > 0.8) {
+    const max = Math.max(...nums), min = Math.min(...nums);
+    if (/recommend|nps|likely/i.test(header) && max <= 10) return 'nps';
+    if (max <= 5 && min >= 1) return 'likert';
+    return 'numerical';
+  }
+  const unique = new Set(nonEmpty.map(String));
+  if (unique.size <= 12) return 'categorical';
+  return 'open_ended';
+};
+
+const pn = v => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = parseFloat(String(v).replace(/[^0-9.-]/g, ''));
+  return isNaN(n) ? null : n;
+};
+
+const avg = arr => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
+
+const analyzeQuestion = (cfg, preRows, postRows) => {
+  const { analysisType: type, preColumn: pc, postColumn: sc, options = [], likertThreshold: lt = 4 } = cfg;
+  const preVals = pc ? preRows.map(r => r[pc]).filter(v => v !== '' && v != null) : [];
+  const postVals = sc ? postRows.map(r => r[sc]).filter(v => v !== '' && v != null) : [];
+
+  if (type === 'numerical') {
+    const pn2 = preVals.map(pn).filter(v => v !== null);
+    const sn = postVals.map(pn).filter(v => v !== null);
+    const pa = avg(pn2), sa = avg(sn);
+    const ch = pa != null && sa != null ? sa - pa : null;
+    const pct = pa != null && sa != null && pa !== 0 ? (sa - pa) / Math.abs(pa) : null;
+    return { type, preAvg: pa, postAvg: sa, preN: pn2.length, postN: sn.length, change: ch, percentChange: pct };
+  }
+  if (type === 'likert') {
+    const pn2 = preVals.map(pn).filter(v => v !== null);
+    const sn = postVals.map(pn).filter(v => v !== null);
+    const pa = avg(pn2), sa = avg(sn);
+    const pp = pn2.length ? pn2.filter(v => v >= lt).length / pn2.length : null;
+    const sp = sn.length ? sn.filter(v => v >= lt).length / sn.length : null;
+    return { type, preAvg: pa, postAvg: sa, prePct: pp, postPct: sp, preN: pn2.length, postN: sn.length,
+             change: pp != null && sp != null ? sp - pp : null, threshold: lt };
+  }
+  if (type === 'nps') {
+    const calcNPS = vals => {
+      const nums = vals.map(pn).filter(v => v !== null);
+      const pro = nums.filter(v => v >= 9).length;
+      const det = nums.filter(v => v <= 6).length;
+      const score = nums.length ? Math.round(((pro - det) / nums.length) * 100) : null;
+      return { promoters: pro, passives: nums.length - pro - det, detractors: det, score, n: nums.length };
+    };
+    return { type, pre: calcNPS(preVals), post: calcNPS(postVals) };
+  }
+  if (type === 'categorical') {
+    const all = [...preVals, ...postVals].map(String).filter(Boolean);
+    const detected = [...new Set(all)];
+    const opts = options.length ? options : detected;
+    const countMap = (vals) => {
+      const c = {};
+      opts.forEach(o => c[o] = 0);
+      vals.forEach(v => { const s = String(v); c[s] = (c[s] || 0) + 1; });
+      return c;
+    };
+    return { type, options: opts, preCounts: countMap(preVals.map(String)),
+             postCounts: countMap(postVals.map(String)), preN: preVals.length, postN: postVals.length };
+  }
+  return { type: 'open_ended', preValues: preVals.map(String), postValues: postVals.map(String) };
+};
+
+const matchRespondents = (preData, postData, preIdCol, postIdCol) => {
+  const norm = v => String(v ?? '').toLowerCase().trim();
+  // Deduplicate: last occurrence wins per ID
+  const preMap = new Map();
+  preData.rows.forEach(r => { const id = norm(r[preIdCol]); if (id) preMap.set(id, r); });
+  const postMap = new Map();
+  postData.rows.forEach(r => { const id = norm(r[postIdCol]); if (id) postMap.set(id, r); });
+  const matchedIds = [...preMap.keys()].filter(id => postMap.has(id));
+  return {
+    matchedPreRows: matchedIds.map(id => preMap.get(id)),
+    matchedPostRows: matchedIds.map(id => postMap.get(id)),
+    preTotal: preMap.size,
+    postTotal: postMap.size,
+    matchedCount: matchedIds.length,
+    preOnly: [...preMap.keys()].filter(id => !postMap.has(id)),
+    postOnly: [...postMap.keys()].filter(id => !preMap.has(id)),
+  };
+};
+
+/* ══════════════════════════════════════════════════════════
+   HEADER
+══════════════════════════════════════════════════════════ */
+
+const Header = ({ page }) => {
+  const steps = [
+    { id: 'upload', label: 'Upload', num: '1' },
+    { id: 'configure', label: 'Configure', num: '2' },
+    { id: 'results', label: 'Results', num: '3' },
+  ];
+  const cur = steps.findIndex(s => s.id === page);
+  return (
+    <header className="bg-white border-b border-gray-200 sticky top-0 z-10 shadow-sm">
+      <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
+        <div className="flex items-center gap-2.5">
+          <div className="w-7 h-7 bg-indigo-600 rounded-lg flex items-center justify-center">
+            <svg viewBox="0 0 20 20" fill="white" className="w-4 h-4">
+              <path d="M2 11a1 1 0 011-1h2a1 1 0 011 1v5a1 1 0 01-1 1H3a1 1 0 01-1-1v-5zm6-4a1 1 0 011-1h2a1 1 0 011 1v9a1 1 0 01-1 1H9a1 1 0 01-1-1V7zm6-3a1 1 0 011-1h2a1 1 0 011 1v12a1 1 0 01-1 1h-2a1 1 0 01-1-1V4z" />
+            </svg>
+          </div>
+          <span className="font-bold text-gray-900 text-sm tracking-tight">Survey Analyzer</span>
+        </div>
+        <div className="flex items-center gap-0">
+          {steps.map((step, i) => (
+            <div key={step.id} className="flex items-center">
+              {i > 0 && <div className={`step-line w-10 ${i <= cur ? 'bg-indigo-400' : 'bg-gray-200'}`} />}
+              <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold
+                ${i === cur ? 'bg-indigo-600 text-white' :
+                  i < cur ? 'bg-indigo-50 text-indigo-700' : 'bg-gray-100 text-gray-400'}`}>
+                <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] font-bold
+                  ${i === cur ? 'bg-white/20' : i < cur ? 'bg-indigo-200' : 'bg-gray-200'}`}>
+                  {i < cur ? '✓' : step.num}
+                </span>
+                {step.label}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </header>
+  );
+};
+
+/* ══════════════════════════════════════════════════════════
+   FILE DROPZONE
+══════════════════════════════════════════════════════════ */
+
+const FileDropzone = ({ label, accent, data, onFile }) => {
+  const [dragging, setDragging] = useState(false);
+  const inputRef = useRef();
+
+  const handle = useCallback(async file => {
+    if (!file) return;
+    try { onFile(await parseFile(file)); }
+    catch (err) { alert('Error reading file: ' + err.message); }
+  }, [onFile]);
+
+  const accentMap = {
+    blue:   { border: 'border-blue-300',   bg: 'bg-blue-50',   dot: 'bg-blue-500',   text: 'text-blue-700',   subtext: 'text-blue-500' },
+    amber:  { border: 'border-amber-300',  bg: 'bg-amber-50',  dot: 'bg-amber-500',  text: 'text-amber-700',  subtext: 'text-amber-500' },
+  };
+  const ac = accentMap[accent];
+
+  return (
+    <div>
+      <div className="flex items-center gap-2 mb-3">
+        <div className={`w-2.5 h-2.5 rounded-full ${ac.dot}`} />
+        <h3 className="font-semibold text-gray-800 text-sm">{label}</h3>
+      </div>
+
+      {!data ? (
+        <div
+          className={`drop-zone border-2 border-dashed rounded-xl p-10 text-center cursor-pointer
+            ${ac.border} ${ac.bg} hover:border-opacity-80 ${dragging ? 'active' : ''}`}
+          onClick={() => inputRef.current.click()}
+          onDragOver={e => { e.preventDefault(); setDragging(true); }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={e => { e.preventDefault(); setDragging(false); handle(e.dataTransfer.files[0]); }}
+        >
+          <svg className="w-10 h-10 mx-auto mb-3 text-gray-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5}
+              d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+          <p className="text-gray-600 font-medium text-sm">Drop file here or <span className={`${ac.text} underline`}>browse</span></p>
+          <p className="text-gray-400 text-xs mt-1">Supports .xlsx, .xls, .csv</p>
+          <input ref={inputRef} type="file" accept=".xlsx,.xls,.csv" className="hidden"
+            onChange={e => handle(e.target.files[0])} />
+        </div>
+      ) : (
+        <div className="border border-gray-200 rounded-xl bg-white overflow-hidden">
+          <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-green-500 flex-shrink-0">✓</span>
+              <span className="font-medium text-gray-800 text-sm truncate">{data.fileName}</span>
+            </div>
+            <button onClick={() => inputRef.current.click()}
+              className="text-xs text-indigo-600 hover:text-indigo-800 flex-shrink-0 ml-2">
+              Change
+            </button>
+          </div>
+          <div className="px-4 py-2 flex gap-4 text-xs text-gray-500 border-b border-gray-50">
+            <span>{data.rowCount.toLocaleString()} rows</span>
+            <span>{data.headers.length} columns</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-gray-400">
+                  {data.headers.slice(0, 5).map(h => (
+                    <th key={h} className="text-left px-3 py-2 font-medium whitespace-nowrap max-w-[120px]">
+                      <span className="block truncate" title={h}>{h.length > 18 ? h.slice(0,18)+'…' : h}</span>
+                    </th>
+                  ))}
+                  {data.headers.length > 5 && <th className="text-left px-3 py-2 text-gray-300">+{data.headers.length-5}</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {data.rows.slice(0, 3).map((row, i) => (
+                  <tr key={i} className="border-t border-gray-50">
+                    {data.headers.slice(0, 5).map(h => (
+                      <td key={h} className="px-3 py-1.5 text-gray-500 max-w-[120px]">
+                        <span className="block truncate" title={String(row[h])}>
+                          {String(row[h] ?? '').slice(0, 22)}{String(row[h] ?? '').length > 22 ? '…' : ''}
+                        </span>
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <input ref={inputRef} type="file" accept=".xlsx,.xls,.csv" className="hidden"
+            onChange={e => handle(e.target.files[0])} />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ══════════════════════════════════════════════════════════
+   UPLOAD PAGE
+══════════════════════════════════════════════════════════ */
+
+const UploadPage = ({ preData, postData, onPreFile, onPostFile, onContinue }) => (
+  <div className="max-w-5xl mx-auto px-6 py-10 fade-in">
+    <div className="mb-8">
+      <h2 className="text-2xl font-bold text-gray-900">Upload Survey Data</h2>
+      <p className="text-gray-500 mt-1 text-sm">Upload your pre and post survey exports. Each file should have one row per respondent.</p>
+    </div>
+    <div className="grid grid-cols-2 gap-6">
+      <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm">
+        <FileDropzone label="Pre Survey" accent="blue" data={preData} onFile={onPreFile} />
+      </div>
+      <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-sm">
+        <FileDropzone label="Post Survey" accent="amber" data={postData} onFile={onPostFile} />
+      </div>
+    </div>
+
+    {preData && postData && (
+      <div className="mt-4 p-4 bg-green-50 border border-green-200 rounded-xl text-sm text-green-700 flex items-center gap-2 fade-in">
+        <span>✓</span>
+        <span>Both files loaded. Click Continue to configure the analysis.</span>
+      </div>
+    )}
+
+    <div className="mt-6 flex justify-end">
+      <button onClick={onContinue} disabled={!preData || !postData}
+        className="px-6 py-2.5 bg-indigo-600 text-white font-medium rounded-xl shadow-sm hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-sm">
+        Continue to Configure →
+      </button>
+    </div>
+  </div>
+);
+
+/* ══════════════════════════════════════════════════════════
+   CONFIGURE PAGE
+══════════════════════════════════════════════════════════ */
+
+const ANALYSIS_TYPES = [
+  { value: 'numerical', label: 'Numerical Average' },
+  { value: 'likert',    label: 'Likert (% Agreement)' },
+  { value: 'nps',       label: 'NPS Score' },
+  { value: 'categorical', label: 'Categorical' },
+  { value: 'open_ended',  label: 'Skip / Open Ended' },
+];
+
+const ColSelect = ({ value, onChange, headers, placeholder }) => (
+  <select value={value || ''} onChange={e => onChange(e.target.value || null)}
+    className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5 bg-white text-gray-700
+               focus:outline-none focus:ring-1 focus:ring-indigo-400 truncate">
+    <option value="">{placeholder || '— none —'}</option>
+    {headers.map(h => (
+      <option key={h} value={h} title={h}>{h.length > 45 ? h.slice(0,45)+'…' : h}</option>
+    ))}
+  </select>
+);
+
+const ConfigurePage = ({ preData, postData, preIdCol, postIdCol, questions,
+                          onPreIdCol, onPostIdCol, onQuestions, onBack, onViewResults }) => {
+
+  const match = useMemo(() => {
+    if (!preIdCol || !postIdCol) return null;
+    return matchRespondents(preData, postData, preIdCol, postIdCol);
+  }, [preIdCol, postIdCol, preData, postData]);
+
+  const update = (idx, field, val) => {
+    const q = [...questions];
+    q[idx] = { ...q[idx], [field]: val };
+    onQuestions(q);
+  };
+
+  const remove = idx => onQuestions(questions.filter((_, i) => i !== idx));
+
+  const addRow = () => onQuestions([...questions, {
+    id: Math.random().toString(36).slice(2),
+    tag: 'New Question',
+    analysisType: 'categorical',
+    preColumn: null,
+    postColumn: null,
+    options: [],
+    higherIsBetter: true,
+  }]);
+
+  const activeCount = questions.filter(q => q.analysisType !== 'open_ended').length;
+
+  return (
+    <div className="max-w-7xl mx-auto px-6 py-8 fade-in">
+      <div className="mb-6">
+        <h2 className="text-2xl font-bold text-gray-900">Configure Analysis</h2>
+        <p className="text-gray-500 text-sm mt-1">Review auto-detected question pairs and set the analysis type for each.</p>
+      </div>
+
+      {/* Step 1: Respondent ID */}
+      <div className="bg-white rounded-2xl border border-gray-200 p-5 shadow-sm mb-5">
+        <h3 className="font-semibold text-gray-800 text-sm mb-3 flex items-center gap-2">
+          <span className="bg-indigo-100 text-indigo-700 w-5 h-5 rounded-full flex items-center justify-center text-xs font-bold">1</span>
+          Respondent Identifier Column
+        </h3>
+        <div className="grid grid-cols-3 gap-4 items-end">
+          <div>
+            <label className="block text-xs font-medium text-gray-500 mb-1.5">Pre Survey — ID column</label>
+            <select value={preIdCol} onChange={e => onPreIdCol(e.target.value)}
+              className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-indigo-400">
+              {preData.headers.map(h => <option key={h} value={h}>{h}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-gray-500 mb-1.5">Post Survey — ID column</label>
+            <select value={postIdCol} onChange={e => onPostIdCol(e.target.value)}
+              className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-1 focus:ring-indigo-400">
+              {postData.headers.map(h => <option key={h} value={h}>{h}</option>)}
+            </select>
+          </div>
+          <div className={`rounded-xl px-4 py-3 text-sm font-medium text-center
+            ${match ? (match.matchedCount > 0 ? 'bg-green-50 text-green-700' : 'bg-red-50 text-red-600') : 'bg-gray-50 text-gray-400'}`}>
+            {match
+              ? match.matchedCount > 0
+                ? `✓ ${match.matchedCount} matched respondents`
+                : '⚠ No matches found — check ID columns'
+              : 'Select ID columns above'}
+          </div>
+        </div>
+        {match && match.matchedCount > 0 && (
+          <div className="mt-2 flex gap-4 text-xs text-gray-400">
+            <span>Pre total: {match.preTotal}</span>
+            <span>Post total: {match.postTotal}</span>
+            <span>Pre only: {match.preOnly.length}</span>
+            <span>Post only: {match.postOnly.length}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Step 2: Question Mapping */}
+      <div className="bg-white rounded-2xl border border-gray-200 shadow-sm mb-5 overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-gray-100 flex items-center justify-between">
+          <h3 className="font-semibold text-gray-800 text-sm flex items-center gap-2">
+            <span className="bg-indigo-100 text-indigo-700 w-5 h-5 rounded-full flex items-center justify-center text-xs font-bold">2</span>
+            Question Mapping
+            <span className="bg-gray-100 text-gray-500 text-xs px-2 py-0.5 rounded-full">{activeCount} active</span>
+          </h3>
+          <button onClick={addRow}
+            className="text-xs text-indigo-600 hover:text-indigo-800 font-semibold flex items-center gap-1">
+            + Add Row
+          </button>
+        </div>
+        <div className="q-table-wrap">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 bg-gray-50 z-10">
+              <tr className="text-gray-500 uppercase tracking-wide text-[10px]">
+                <th className="text-left px-4 py-2.5 w-44">Tag / Label</th>
+                <th className="text-left px-4 py-2.5 w-44">Analysis Type</th>
+                <th className="text-left px-4 py-2.5">Pre Column</th>
+                <th className="text-left px-4 py-2.5">Post Column</th>
+                <th className="text-left px-4 py-2.5 w-36">Direction</th>
+                <th className="px-4 py-2.5 w-8"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {questions.map((q, i) => (
+                <tr key={q.id} className={`border-t border-gray-50 transition-opacity
+                  ${q.analysisType === 'open_ended' ? 'opacity-40' : 'hover:bg-gray-50/60'}`}>
+                  <td className="px-4 py-2">
+                    <input value={q.tag} onChange={e => update(i, 'tag', e.target.value)}
+                      className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5
+                                 focus:outline-none focus:ring-1 focus:ring-indigo-400" />
+                  </td>
+                  <td className="px-4 py-2">
+                    <select value={q.analysisType} onChange={e => update(i, 'analysisType', e.target.value)}
+                      className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5 bg-white
+                                 focus:outline-none focus:ring-1 focus:ring-indigo-400">
+                      {ANALYSIS_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
+                    </select>
+                  </td>
+                  <td className="px-4 py-2">
+                    <ColSelect value={q.preColumn} headers={preData.headers}
+                      placeholder="Pre-only" onChange={v => update(i, 'preColumn', v)} />
+                  </td>
+                  <td className="px-4 py-2">
+                    <ColSelect value={q.postColumn} headers={postData.headers}
+                      placeholder="Post-only" onChange={v => update(i, 'postColumn', v)} />
+                  </td>
+                  <td className="px-4 py-2">
+                    {['numerical','likert','nps'].includes(q.analysisType) && (
+                      <select value={q.higherIsBetter ? 'up' : 'down'}
+                        onChange={e => update(i, 'higherIsBetter', e.target.value === 'up')}
+                        className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5 bg-white
+                                   focus:outline-none focus:ring-1 focus:ring-indigo-400">
+                        <option value="up">↑ Higher = Better</option>
+                        <option value="down">↓ Lower = Better</option>
+                      </select>
+                    )}
+                  </td>
+                  <td className="px-4 py-2 text-center">
+                    <button onClick={() => remove(i)}
+                      className="text-gray-300 hover:text-red-400 transition-colors text-base leading-none font-bold">×</button>
+                  </td>
+                </tr>
+              ))}
+              {questions.length === 0 && (
+                <tr><td colSpan="6" className="px-4 py-8 text-center text-gray-400">
+                  No questions configured. Click "+ Add Row" to add one.
+                </td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="flex justify-between">
+        <button onClick={onBack}
+          className="px-5 py-2.5 text-gray-500 font-medium hover:text-gray-900 text-sm transition-colors">
+          ← Back
+        </button>
+        <button onClick={onViewResults}
+          disabled={!match || match.matchedCount === 0}
+          className="px-6 py-2.5 bg-indigo-600 text-white font-medium rounded-xl shadow-sm hover:bg-indigo-700
+                     disabled:opacity-40 disabled:cursor-not-allowed transition-colors text-sm">
+          View Results →
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/* ══════════════════════════════════════════════════════════
+   METRIC CARDS
+══════════════════════════════════════════════════════════ */
+
+const ChangeTag = ({ change, percentChange, higherIsBetter = true, unit = '' }) => {
+  if (change === null || change === undefined) return null;
+  const good = higherIsBetter ? change > 0 : change < 0;
+  const neutral = Math.abs(change) < 0.0001;
+  const [bg, text, arrow] = neutral
+    ? ['bg-gray-100', 'text-gray-500', '→']
+    : good
+      ? ['bg-emerald-50', 'text-emerald-700', '↑']
+      : ['bg-red-50', 'text-red-600', '↓'];
+  const label = percentChange != null
+    ? `${percentChange >= 0 ? '+' : ''}${(percentChange * 100).toFixed(1)}%`
+    : `${change >= 0 ? '+' : ''}${change.toFixed(2)}${unit}`;
+  return (
+    <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-bold ${bg} ${text}`}>
+      {arrow} {label}
+    </span>
+  );
+};
+
+const StatBox = ({ value, label, accent }) => {
+  const styles = {
+    blue:  { wrap: 'bg-blue-50 border-blue-100',  val: 'text-blue-800',  sub: 'text-blue-500' },
+    amber: { wrap: 'bg-amber-50 border-amber-100', val: 'text-amber-800', sub: 'text-amber-500' },
+  };
+  const s = styles[accent];
+  return (
+    <div className={`border rounded-xl p-4 text-center ${s.wrap}`}>
+      <div className={`text-3xl font-bold tabular-nums ${s.val}`}>{value ?? '—'}</div>
+      <div className={`text-xs mt-1 ${s.sub}`}>{label}</div>
+    </div>
+  );
+};
+
+// ── Numerical ──────────────────────────────────────────
+const NumericalCard = ({ config, result }) => (
+  <div className="metric-card bg-white rounded-2xl border border-gray-200 p-5 shadow-sm fade-in">
+    <div className="flex items-start justify-between mb-4">
+      <div>
+        <h3 className="font-semibold text-gray-900 text-sm">{config.tag}</h3>
+        <span className="text-[10px] text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full font-medium">Numerical Average</span>
+      </div>
+      <ChangeTag change={result.change} percentChange={result.percentChange} higherIsBetter={config.higherIsBetter} />
+    </div>
+    <div className="grid grid-cols-2 gap-3">
+      <StatBox value={result.preAvg?.toFixed(2)} label={`Pre (n=${result.preN})`} accent="blue" />
+      <StatBox value={result.postAvg?.toFixed(2)} label={`Post (n=${result.postN})`} accent="amber" />
+    </div>
+  </div>
+);
+
+// ── Likert ────────────────────────────────────────────
+const LikertCard = ({ config, result }) => (
+  <div className="metric-card bg-white rounded-2xl border border-gray-200 p-5 shadow-sm fade-in">
+    <div className="flex items-start justify-between mb-4">
+      <div>
+        <h3 className="font-semibold text-gray-900 text-sm">{config.tag}</h3>
+        <span className="text-[10px] text-purple-600 bg-purple-50 px-2 py-0.5 rounded-full font-medium">Likert Agreement</span>
+      </div>
+      <ChangeTag change={result.change} higherIsBetter={config.higherIsBetter} unit=" pts" />
+    </div>
+    <div className="grid grid-cols-2 gap-3 mb-3">
+      <StatBox value={result.prePct != null ? Math.round(result.prePct * 100) + '%' : null}
+               label={`Pre (n=${result.preN})`} accent="blue" />
+      <StatBox value={result.postPct != null ? Math.round(result.postPct * 100) + '%' : null}
+               label={`Post (n=${result.postN})`} accent="amber" />
+    </div>
+    <div className="flex justify-between text-[10px] text-gray-400">
+      <span>Pre avg: {result.preAvg?.toFixed(2) ?? '—'}</span>
+      <span>% scoring ≥{result.threshold}</span>
+      <span>Post avg: {result.postAvg?.toFixed(2) ?? '—'}</span>
+    </div>
+  </div>
+);
+
+// ── NPS ───────────────────────────────────────────────
+const NPSBar = ({ data, label }) => {
+  if (!data || data.n === 0) return <div className="text-xs text-gray-400 text-center py-4">No data</div>;
+  const dp = (data.detractors / data.n) * 100;
+  const pp = (data.passives   / data.n) * 100;
+  const rp = (data.promoters  / data.n) * 100;
+  const positive = data.score >= 0;
+  return (
+    <div>
+      <div className="text-center mb-3">
+        <span className={`text-4xl font-bold tabular-nums ${positive ? 'text-emerald-600' : 'text-red-500'}`}>
+          {data.score != null ? (data.score >= 0 ? '+' : '') + data.score : '—'}
+        </span>
+        <div className="text-xs text-gray-500 mt-0.5">{label} (n={data.n})</div>
+      </div>
+      <div className="flex h-5 rounded-full overflow-hidden text-[10px] font-bold mb-1.5">
+        {dp > 0 && <div style={{width: dp+'%'}} className="bg-red-400 flex items-center justify-center text-white" title={`Detractors: ${data.detractors}`}>{dp > 12 ? Math.round(dp)+'%' : ''}</div>}
+        {pp > 0 && <div style={{width: pp+'%'}} className="bg-gray-300 flex items-center justify-center text-gray-600" title={`Passives: ${data.passives}`}>{pp > 12 ? Math.round(pp)+'%' : ''}</div>}
+        {rp > 0 && <div style={{width: rp+'%'}} className="bg-emerald-400 flex items-center justify-center text-white" title={`Promoters: ${data.promoters}`}>{rp > 12 ? Math.round(rp)+'%' : ''}</div>}
+      </div>
+      <div className="flex justify-between text-[10px] text-gray-400">
+        <span className="text-red-400">Detractors ({data.detractors})</span>
+        <span>Passives ({data.passives})</span>
+        <span className="text-emerald-600">Promoters ({data.promoters})</span>
+      </div>
+    </div>
+  );
+};
+
+const NPSCard = ({ config, result }) => {
+  const { pre, post } = result;
+  const scoreDiff = pre?.score != null && post?.score != null ? post.score - pre.score : null;
+  return (
+    <div className="metric-card bg-white rounded-2xl border border-gray-200 p-5 shadow-sm fade-in col-span-2">
+      <div className="flex items-start justify-between mb-5">
+        <div>
+          <h3 className="font-semibold text-gray-900 text-sm">{config.tag}</h3>
+          <span className="text-[10px] text-amber-600 bg-amber-50 px-2 py-0.5 rounded-full font-medium">Net Promoter Score</span>
+        </div>
+        {scoreDiff !== null && (
+          <ChangeTag change={scoreDiff} higherIsBetter={true} unit=" pts" />
+        )}
+      </div>
+      <div className="grid grid-cols-2 gap-8">
+        <NPSBar data={pre} label="Pre" />
+        <NPSBar data={post} label="Post" />
+      </div>
+    </div>
+  );
+};
+
+// ── Categorical ──────────────────────────────────────
+const CategoricalCard = ({ config, result }) => {
+  const canvasRef = useRef(null);
+  const chartRef  = useRef(null);
+
+  useEffect(() => {
+    if (!canvasRef.current || !result.options?.length) return;
+    if (chartRef.current) { chartRef.current.destroy(); chartRef.current = null; }
+
+    const preN = result.preN || 1, postN = result.postN || 1;
+    const ctx = canvasRef.current.getContext('2d');
+    chartRef.current = new Chart(ctx, {
+      type: 'bar',
+      data: {
+        labels: result.options.map(o => o.length > 35 ? o.slice(0,35)+'…' : o),
+        datasets: [
+          {
+            label: `Pre (n=${result.preN})`,
+            data: result.options.map(o => +((result.preCounts[o] || 0) / preN * 100).toFixed(1)),
+            backgroundColor: 'rgba(99,102,241,0.75)',
+            borderColor:     'rgba(99,102,241,1)',
+            borderWidth: 1, borderRadius: 3,
+          },
+          {
+            label: `Post (n=${result.postN})`,
+            data: result.options.map(o => +((result.postCounts[o] || 0) / postN * 100).toFixed(1)),
+            backgroundColor: 'rgba(245,158,11,0.75)',
+            borderColor:     'rgba(245,158,11,1)',
+            borderWidth: 1, borderRadius: 3,
+          },
+        ],
+      },
+      options: {
+        indexAxis: 'y',
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+          legend: { position: 'top', labels: { font: { size: 11 }, boxWidth: 12, padding: 12 } },
+          tooltip: {
+            callbacks: {
+              label: ctx => {
+                const opt = result.options[ctx.dataIndex];
+                const raw = ctx.datasetIndex === 0 ? result.preCounts[opt] : result.postCounts[opt];
+                return ` ${ctx.formattedValue}% (${raw || 0} responses)`;
+              }
+            }
+          }
+        },
+        scales: {
+          x: { max: 100, ticks: { callback: v => v + '%', font: { size: 10 } }, grid: { color: 'rgba(0,0,0,0.04)' } },
+          y: { ticks: { font: { size: 10 } }, grid: { display: false } },
+        },
+      },
+    });
+    return () => { if (chartRef.current) { chartRef.current.destroy(); chartRef.current = null; } };
+  }, [result]);
+
+  const h = Math.max(180, result.options.length * 44 + 80);
+
+  return (
+    <div className="metric-card bg-white rounded-2xl border border-gray-200 p-5 shadow-sm fade-in col-span-2">
+      <div className="mb-4">
+        <h3 className="font-semibold text-gray-900 text-sm">{config.tag}</h3>
+        <span className="text-[10px] text-teal-600 bg-teal-50 px-2 py-0.5 rounded-full font-medium">Categorical</span>
+      </div>
+      <div style={{ height: h + 'px' }}>
+        <canvas ref={canvasRef} />
+      </div>
+    </div>
+  );
+};
+
+/* ══════════════════════════════════════════════════════════
+   RESULTS PAGE
+══════════════════════════════════════════════════════════ */
+
+const ResultsPage = ({ preData, postData, preIdCol, postIdCol, questions, onBack }) => {
+  const match = useMemo(
+    () => matchRespondents(preData, postData, preIdCol, postIdCol),
+    [preData, postData, preIdCol, postIdCol]
+  );
+
+  const results = useMemo(() =>
+    questions
+      .filter(q => q.analysisType !== 'open_ended' && (q.preColumn || q.postColumn))
+      .map(q => ({ config: q, result: analyzeQuestion(q, match.matchedPreRows, match.matchedPostRows) })),
+    [questions, match]
+  );
+
+  const [activeTab, setActiveTab] = useState('all');
+  const tabs = [
+    { id: 'all', label: 'All Results' },
+    { id: 'numerical', label: 'Numerical' },
+    { id: 'likert', label: 'Likert' },
+    { id: 'categorical', label: 'Categorical' },
+    { id: 'nps', label: 'NPS' },
+  ];
+
+  const visible = activeTab === 'all' ? results : results.filter(r => r.result.type === activeTab);
+
+  return (
+    <div className="max-w-7xl mx-auto px-6 py-8 fade-in">
+      {/* Summary Banner */}
+      <div className="bg-gradient-to-br from-indigo-600 to-indigo-800 rounded-2xl p-6 mb-6 text-white shadow-lg">
+        <div className="flex items-start justify-between">
+          <div>
+            <h2 className="text-2xl font-bold">Survey Analysis Results</h2>
+            <p className="text-indigo-200 text-sm mt-0.5">Pre-to-post comparison · matched respondents only</p>
+          </div>
+          <button onClick={onBack} className="text-indigo-200 hover:text-white text-xs underline">← Reconfigure</button>
+        </div>
+        <div className="grid grid-cols-3 gap-4 mt-5">
+          {[
+            { label: 'Pre Respondents',     value: match.preTotal,    dim: false },
+            { label: 'Post Respondents',    value: match.postTotal,   dim: false },
+            { label: 'Matched (both)',      value: match.matchedCount, dim: false },
+          ].map(({ label, value }) => (
+            <div key={label} className="bg-white/15 rounded-xl p-4">
+              <div className="text-3xl font-bold tabular-nums">{value}</div>
+              <div className="text-xs text-indigo-200 mt-0.5">{label}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex gap-1 mb-5 bg-gray-100 rounded-xl p-1 w-fit">
+        {tabs.map(t => {
+          const count = t.id === 'all' ? results.length : results.filter(r => r.result.type === t.id).length;
+          if (t.id !== 'all' && count === 0) return null;
+          return (
+            <button key={t.id} onClick={() => setActiveTab(t.id)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-all
+                ${activeTab === t.id ? 'bg-white text-indigo-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}>
+              {t.label}
+              <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[10px]
+                ${activeTab === t.id ? 'bg-indigo-100 text-indigo-600' : 'bg-gray-200 text-gray-400'}`}>
+                {count}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Metric Grid */}
+      {visible.length > 0 ? (
+        <div className="grid grid-cols-2 gap-5">
+          {visible.map(({ config, result }) => {
+            if (result.type === 'numerical')   return <NumericalCard   key={config.id} config={config} result={result} />;
+            if (result.type === 'likert')      return <LikertCard      key={config.id} config={config} result={result} />;
+            if (result.type === 'nps')         return <NPSCard         key={config.id} config={config} result={result} />;
+            if (result.type === 'categorical') return <CategoricalCard key={config.id} config={config} result={result} />;
+            return null;
+          })}
+        </div>
+      ) : (
+        <div className="text-center py-24 text-gray-400">
+          <div className="text-5xl mb-4">📊</div>
+          <p className="text-lg font-medium text-gray-500">No results to show</p>
+          <p className="text-sm mt-1">Try a different tab or go back to add question mappings</p>
+        </div>
+      )}
+
+      {match.matchedCount === 0 && (
+        <div className="mt-6 p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-700">
+          ⚠️ No matched respondents found. Check that the ID columns in Configure contain the same values in both surveys.
+        </div>
+      )}
+
+      <div className="mt-8 text-center text-xs text-gray-300">
+        Analysis based on {match.matchedCount} respondents who completed both surveys
+      </div>
+    </div>
+  );
+};
+
+/* ══════════════════════════════════════════════════════════
+   APP ROOT
+══════════════════════════════════════════════════════════ */
+
+const App = () => {
+  const [page, setPage] = useState('upload');
+  const [preData, setPreData]       = useState(null);
+  const [postData, setPostData]     = useState(null);
+  const [preIdCol, setPreIdCol]     = useState('');
+  const [postIdCol, setPostIdCol]   = useState('');
+  const [questions, setQuestions]   = useState([]);
+
+  const handlePreFile  = d => { setPreData(d);  setPreIdCol(detectIdColumn(d.headers, d.rows)); };
+  const handlePostFile = d => { setPostData(d); setPostIdCol(detectIdColumn(d.headers, d.rows)); };
+
+  const handleContinue = () => {
+    const pairs = autoMatchColumns(preData.headers, postData.headers);
+    const qs = pairs
+      .filter(p => p.pre !== preIdCol && p.post !== postIdCol)
+      .filter(p => p.pre || p.post)
+      .map(p => {
+        const sample = p.pre  ? preData.rows.slice(0, 30).map(r => r[p.pre])
+                     : p.post ? postData.rows.slice(0, 30).map(r => r[p.post]) : [];
+        const aType = detectType(p.pre || p.post || '', sample);
+        return {
+          id: Math.random().toString(36).slice(2),
+          tag: (p.pre || p.post || '').slice(0, 70),
+          analysisType: aType,
+          preColumn:  p.pre  || null,
+          postColumn: p.post || null,
+          options: [],
+          higherIsBetter: true,
+        };
+      });
+    setQuestions(qs);
+    setPage('configure');
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50">
+      <Header page={page} />
+      {page === 'upload' && (
+        <UploadPage
+          preData={preData} postData={postData}
+          onPreFile={handlePreFile} onPostFile={handlePostFile}
+          onContinue={handleContinue}
+        />
+      )}
+      {page === 'configure' && preData && postData && (
+        <ConfigurePage
+          preData={preData} postData={postData}
+          preIdCol={preIdCol} postIdCol={postIdCol}
+          questions={questions}
+          onPreIdCol={setPreIdCol} onPostIdCol={setPostIdCol}
+          onQuestions={setQuestions}
+          onBack={() => setPage('upload')}
+          onViewResults={() => setPage('results')}
+        />
+      )}
+      {page === 'results' && preData && postData && (
+        <ResultsPage
+          preData={preData} postData={postData}
+          preIdCol={preIdCol} postIdCol={postIdCol}
+          questions={questions}
+          onBack={() => setPage('configure')}
+        />
+      )}
+    </div>
+  );
+};
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+</script>
+</body>
+</html>
